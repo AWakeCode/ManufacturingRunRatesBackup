@@ -1,0 +1,587 @@
+# Alex Wakeling 03-24-2026  |     Manufacturing Run Rates Project
+# _________________________⌟
+# This file takes in the CSV output from weighing.py and calculates several things, creates visualizations etc.
+
+# Formula was used as an intermediary... all work orders now have descriptions... most have category, some have family and some have SKU...
+# 9923 total rows of information: 780 missing rows in SKU, 82 missing in Category, 640 missing Product Family, 0 missing Description.
+
+import pandas as pd
+import numpy as np
+import seaborn as sns
+import matplotlib.pyplot as plt
+import os
+import time
+# from scipy.stats import shapiro
+# from scipy.stats import levene
+# from scipy.stats import boxcox
+from scipy.stats import kruskal
+from sklearn.linear_model import LinearRegression
+import statsmodels.api as sm
+from statsmodels.formula.api import ols
+import statsmodels.formula.api as smf
+from scipy.stats import kruskal
+
+input_path = "../data/Input/AW_weighing_cycle_timesAddedMOQ.csv"
+output_dir = "../data/outputs/WeighingRunRates"
+os.makedirs(output_dir, exist_ok=True)
+df = pd.read_csv(
+    input_path, encoding="latin1"
+)  # dont ask why it's latin1... UTF-8 (default) breaks it. (ERROR: UnicodeDecodeError: 'utf-8' codec can't decode byte 0xe9)
+
+df["start_time"] = pd.to_datetime(df["start_time"], errors="coerce")
+df["end_time"] = pd.to_datetime(df["end_time"], errors="coerce")
+df["cycle_minutes"] = pd.to_numeric(df["cycle_minutes"], errors="coerce")
+df["adjusted_cycle_minutes"] = pd.to_numeric(df["adjusted_cycle_minutes"], errors="coerce")
+df["ingredient_count"] = pd.to_numeric(df["ingredient_count"], errors="coerce")
+df["kg_per_blend"] = pd.to_numeric(df["kg_per_blend"], errors="coerce")
+
+# treat missing cycle times as separate category (to effectively remove them from calculations)
+df["cycle_time_status"] = np.where(
+    df["adjusted_cycle_minutes"].isna(), "Missing", "Valid"
+)
+df_valid = df[df["adjusted_cycle_minutes"] >= 2].copy()  # same as df (entire dataset), but only rows with cycle times >= 2 minutes (removes all zeros as well)
+
+
+# -----------------------------
+# Compute Run Rates
+# -----------------------------
+df["run_rate_batches_per_hour"] = 60 / df["adjusted_cycle_minutes"]
+df_valid["run_rate_batches_per_hour"] = 60 / df_valid["adjusted_cycle_minutes"]
+df.loc[df["cycle_time_status"] == "Missing", "run_rate_batches_per_hour"] = np.nan
+df.loc[df["adjusted_cycle_minutes"] <= 0, "run_rate_batches_per_hour"] = np.nan
+df_valid.loc[df_valid["adjusted_cycle_minutes"] <= 0, "run_rate_batches_per_hour"] = (np.nan)
+
+def classify_shift(ts):
+    if pd.isna(ts):
+        return "Unknown"
+    hour = ts.hour
+    minute = ts.minute
+    # Shift 1: 6:01am – 2:00pm
+    if (
+        (hour > 6 and hour < 14)
+        or (hour == 6 and minute >= 1)
+        or (hour == 14 and minute == 0)
+    ):
+        return "Shift 1"
+    # Shift 2: 2:01pm – 10:00pm
+    if (
+        (hour > 14 and hour < 22)
+        or (hour == 14 and minute >= 1)
+        or (hour == 22 and minute == 0)
+    ):
+        return "Shift 2"
+    # Shift 3: 10:01pm – 6:00am (wraps past midnight)
+    # Case 1: 22:01–23:59
+    if (hour == 22 and minute >= 1) or (hour > 22 and hour <= 23):
+        return "Shift 3"
+    # Case 2: 00:00–06:00
+    if hour >= 0 and hour <= 6:
+        return "Shift 3"
+df["shift"] = df["start_time"].apply(classify_shift)
+
+
+# -----------------------------
+# Summary Tables
+# -----------------------------
+df_valid = df[df["adjusted_cycle_minutes"] > 0].copy()
+valid_df = df_valid.copy()
+
+operator_summary = (
+    valid_df.groupby("INSPECTED_BY")
+    .agg(
+        batches=("MBR_REF_NO", "count"),
+        avg_cycle=("adjusted_cycle_minutes", "mean"),
+        median_cycle=("adjusted_cycle_minutes", "median"),
+        std_cycle=("adjusted_cycle_minutes", "std"),
+        avg_run_rate=("run_rate_batches_per_hour", "mean"),
+        avg_ingredients=("ingredient_count", "mean"),
+        median_ingredients=("ingredient_count", "median"),
+        avg_kg_per_blend=("kg_per_blend", "mean"),
+        median_kg_per_blend=("kg_per_blend", "median")
+    )
+    .sort_values("avg_cycle")
+)
+
+room_summary = (
+    valid_df.groupby("ROOM_NUMBER")
+    .agg(
+        batches=("MBR_REF_NO", "count"),
+        avg_cycle=("adjusted_cycle_minutes", "mean"),
+        median_cycle=("adjusted_cycle_minutes", "median"),
+        std_cycle=("adjusted_cycle_minutes", "std"),
+        avg_run_rate=("run_rate_batches_per_hour", "mean"),
+        avg_ingredients=("ingredient_count", "mean"),
+        avg_kg_per_blend=("kg_per_blend", "mean")
+    )
+    .sort_values("avg_cycle")
+)
+
+formula_summary = (
+    valid_df.groupby("FORMULA_NUMBER")
+    .agg(
+        batches=("MBR_REF_NO", "count"),
+        avg_cycle=("adjusted_cycle_minutes", "mean"),
+        median_cycle=("adjusted_cycle_minutes", "median"),
+        std_cycle=("adjusted_cycle_minutes", "std"),
+        avg_run_rate=("run_rate_batches_per_hour", "mean"),
+        avg_ingredients=("ingredient_count", "mean"),
+        median_ingredients=("ingredient_count", "median"),
+        avg_kg_per_blend=("kg_per_blend", "mean"),
+        median_kg_per_blend=("kg_per_blend", "median")
+    )
+    .sort_values("batches", ascending=False)
+)
+
+campaign_summary = valid_df.groupby("campaign_size").agg(
+    batches=("MBR_REF_NO", "count"),
+    avg_cycle=("adjusted_cycle_minutes", "mean"),
+    median_cycle=("adjusted_cycle_minutes", "median"),
+    avg_ingredients=("ingredient_count", "mean"),
+    avg_kg_per_blend=("kg_per_blend", "mean")
+)
+
+shift_summary = (
+    valid_df.groupby("shift")
+    .agg(
+        batches=("MBR_REF_NO", "count"),
+        avg_cycle=("adjusted_cycle_minutes", "mean"),
+        median_cycle=("adjusted_cycle_minutes", "median"),
+        std_cycle=("adjusted_cycle_minutes", "std"),
+        avg_run_rate=("run_rate_batches_per_hour", "mean"),
+        avg_ingredients=("ingredient_count", "mean"),
+        avg_kg_per_blend=("kg_per_blend", "mean")
+    )
+    .sort_values("shift")
+)
+
+category_summary = (
+    df_valid.groupby("Category")
+    .agg(
+        batches=("MBR_REF_NO", "count"),
+        min_cycle=("adjusted_cycle_minutes", "min"),
+        median_cycle=("adjusted_cycle_minutes", "median"),
+        max_cycle=("adjusted_cycle_minutes", "max"),
+        mean_cycle=("adjusted_cycle_minutes", "mean"),
+        std_cycle=("adjusted_cycle_minutes", "std"),
+        avg_ingredients=("ingredient_count", "mean"),
+        median_ingredients=("ingredient_count", "median"),
+        max_ingredients=("ingredient_count", "max")
+    )
+    .sort_index() #alphabetical order
+)
+
+# save summaries
+operator_summary.to_csv(f"{output_dir}/operator_summary.csv")
+room_summary.to_csv(f"{output_dir}/room_summary.csv")
+formula_summary.to_csv(f"{output_dir}/weighing_formula_summary.csv")
+campaign_summary.to_csv(f"{output_dir}/campaign_summary.csv")
+shift_summary.to_csv(f"{output_dir}/shift_summary.csv")
+category_summary.to_csv(f"{output_dir}/category_summary.csv")
+df.to_csv(f"{output_dir}/data_weighing_run_rates.csv", index=False) #saves entire dataset, comment out to run faster if you don't need it
+
+
+# -----------------------------
+# Outlier Detection (Z-score) (if abs(z) > 3 then its included here as an outlier)
+# -----------------------------
+valid_df["zscore"] = (
+    valid_df["adjusted_cycle_minutes"] - valid_df["adjusted_cycle_minutes"].mean()
+) / valid_df["adjusted_cycle_minutes"].std()
+
+outliers = valid_df[valid_df["zscore"].abs() > 3]
+outliers.to_csv(f"{output_dir}/outliers.csv", index=False)
+
+# -----------------------------
+# Visualizations
+# -----------------------------
+sns.set(style="whitegrid")
+
+# histogram + KDE (including zeros)
+plt.figure(figsize=(10, 6))
+sns.histplot(df["adjusted_cycle_minutes"], kde=True, bins=40)
+plt.title("Adjusted Cycle Times (Including Zeros)")
+plt.xlabel("Adjusted Cycle Time (minutes)")
+plt.ylabel("Frequency")
+plt.tight_layout()
+plt.savefig(f"{output_dir}/hist_cycle_times.png")
+plt.close()
+
+# non-zero Histogram
+nonzero = valid_df[valid_df["adjusted_cycle_minutes"] > 0]
+plt.figure(figsize=(10, 6))
+sns.histplot(nonzero["adjusted_cycle_minutes"], kde=True, bins=40)
+plt.title("Distribution of Adjusted Cycle Times (Non‑Zero Only)")
+plt.xlabel("Adjusted Cycle Time (minutes)")
+plt.ylabel("Frequency")
+plt.tight_layout()
+plt.savefig(f"{output_dir}/hist_cycle_times_nonzero.png")
+plt.close()
+
+# boxplot by Operator
+#also order but based on batch count (descending), then boxplot here
+order = (
+    df_valid.groupby("INSPECTED_BY")["MBR_REF_NO"]
+    .count()
+    .sort_values(ascending=False)
+    .index
+)
+plt.figure(figsize=(14, 6))
+sns.boxplot(data=df_valid, x="INSPECTED_BY", y="adjusted_cycle_minutes", order=order)
+plt.xticks(rotation=90)
+plt.title("Adjusted Cycle Time by Operator")
+plt.tight_layout()
+plt.savefig(f"{output_dir}/boxplot_operator.png")
+plt.close()
+
+# boxplot by Room (total)
+#compute order based on median cycle time per room, then boxplot like normal
+order = (
+    df_valid.groupby("ROOM_NUMBER")["adjusted_cycle_minutes"]
+    .median()
+    .sort_values()
+    .index
+)
+plt.figure(figsize=(12, 6))
+sns.boxplot(data=df_valid, x="ROOM_NUMBER", y="adjusted_cycle_minutes", order=order)
+plt.xticks(rotation=45)
+plt.title("Adjusted Cycle Time by Room (Sorted)")
+plt.tight_layout()
+plt.savefig(f"{output_dir}/boxplot_room_sorted.png")
+plt.close()
+
+# boxplot for PWB rooms
+pwb_rooms = [f"PWB{i}" for i in range(1, 9)]
+df_pwb = df_valid[df_valid["ROOM_NUMBER"].isin(pwb_rooms)].sort_values("ROOM_NUMBER")
+plt.figure(figsize=(12, 6))
+sns.boxplot(data=df_pwb, x="ROOM_NUMBER", y="adjusted_cycle_minutes")
+plt.xticks(rotation=45)
+plt.title("Adjusted Cycle Time by Room (PWB1–PWB8)")
+plt.tight_layout()
+plt.savefig(f"{output_dir}/boxplot_powder_rooms.png")
+plt.close()
+
+# boxplot for TWB rooms
+twb_rooms = [f"TWB{i}" for i in range(1, 4)]
+df_twb = df_valid[df_valid["ROOM_NUMBER"].isin(twb_rooms)].sort_values("ROOM_NUMBER")
+plt.figure(figsize=(12, 6))
+sns.boxplot(data=df_twb, x="ROOM_NUMBER", y="adjusted_cycle_minutes")
+plt.xticks(rotation=45)
+plt.title("Adjusted Cycle Time by Room (TWB1–TWB3)")
+plt.tight_layout()
+plt.savefig(f"{output_dir}/boxplot_tea_rooms.png")
+plt.close()
+
+# boxplot for LBR rooms
+lbr_rooms = ["LBR1", "LBR2"]
+df_lbr = df_valid[df_valid["ROOM_NUMBER"].isin(lbr_rooms)].sort_values("ROOM_NUMBER")
+plt.figure(figsize=(12, 6))
+sns.boxplot(data=df_lbr, x="ROOM_NUMBER", y="adjusted_cycle_minutes")
+plt.xticks(rotation=45)
+plt.title("Adjusted Cycle Time by Room (LBR1–LBR2)")
+plt.ylim(0, 1400) #setting this so all 3 graphs are on the same scale
+plt.tight_layout()
+plt.savefig(f"{output_dir}/boxplot_liquid_rooms.png")
+plt.close()
+# time.sleep(15) #15 sec
+
+# campaign Size vs Cycle Time
+plt.figure(figsize=(10, 6))
+sns.scatterplot(data=valid_df, x="campaign_size", y="adjusted_cycle_minutes")
+plt.title("Campaign Size vs Adjusted Cycle Time")
+plt.xlabel("Campaign Size")
+plt.ylabel("Adjusted Cycle Time (minutes)")
+plt.tight_layout()
+plt.savefig(f"{output_dir}/campaign_vs_cycle.png")
+plt.close()
+
+# Shift vs Cycle Time
+plt.figure(figsize=(10, 6))
+sns.boxplot(data=valid_df, x="shift", y="adjusted_cycle_minutes")
+plt.title("Shift vs Adjusted Cycle Time")
+plt.xlabel("Shift")
+plt.ylabel("Adjusted Cycle Time (minutes)")
+plt.tight_layout()
+plt.savefig(f"{output_dir}/shift_vs_cycle.png")
+plt.close()
+
+# boxplot by Category
+plt.figure(figsize=(12, 6))
+order = (
+    df_valid.groupby("Category")["adjusted_cycle_minutes"].median().sort_values().index
+)
+sns.boxplot(data=df_valid, x="Category", y="adjusted_cycle_minutes", order=order)
+plt.xticks(rotation=60)
+plt.title("Adjusted Cycle Time by Category")
+plt.xlabel("Category")
+plt.ylabel("Adjusted Cycle Time (minutes)")
+plt.tight_layout()
+plt.savefig(f"{output_dir}/boxplot_category.png")
+plt.close()
+
+# pie chart of formulas by number of batches
+formula_counts = df_valid["FORMULA_NUMBER"].value_counts()
+plt.figure(figsize=(10, 10))
+formula_counts.plot(kind="pie", autopct="%1.1f%%", startangle=90)
+plt.ylabel("")  #removes the y-axis label
+plt.title("Distribution of Batches by Formula")
+plt.tight_layout()
+plt.savefig(f"{output_dir}/formula_batch_pie.png")
+plt.close()
+
+# pie chart of top 20 formulas by number of batches
+formula_counts = df_valid["FORMULA_NUMBER"].value_counts()
+top20 = formula_counts.head(20)
+plt.figure(figsize=(10, 10))
+top20.plot(kind="pie", autopct="%1.1f%%", startangle=90)
+plt.ylabel("")
+plt.title("Top 20 Formulas by Number of Batches")
+plt.tight_layout()
+plt.savefig(f"{output_dir}/formula_batch_pie_top20.png")
+plt.close()
+
+# bar chart of top 20 formulas (of number of batches made) by mean cycle time
+formula_means = df_valid.groupby("FORMULA_NUMBER")["adjusted_cycle_minutes"].mean()
+formula_counts = df_valid["FORMULA_NUMBER"].value_counts()
+formula_stats = pd.DataFrame({
+    "mean_cycle_time": formula_means,
+    "batch_count": formula_counts
+})
+formula_stats = formula_stats.sort_values("batch_count", ascending=False)
+top20 = formula_stats.head(20) #change if I want to see more than top 20
+plt.figure(figsize=(14, 6))
+plt.bar(top20.index.astype(str), top20["mean_cycle_time"], color="#275E30")
+plt.xticks(rotation=45, ha="right")
+plt.title("Top 20 Most-Batched Formulas (Mean Cycle Time)")
+plt.ylabel("Mean Cycle Time (minutes)")
+plt.tight_layout()
+plt.savefig(f"{output_dir}/Formula_top20_batches.png")
+plt.close()
+
+# pareto
+formula_means = df_valid.groupby("FORMULA_NUMBER")["adjusted_cycle_minutes"].mean()
+formula_means_sorted = formula_means.sort_values(ascending=False)
+top20 = formula_means_sorted.head(20)
+cumulative = top20.cumsum() / top20.sum() * 100
+plt.figure(figsize=(14, 6))
+bars = plt.bar(top20.index.astype(str), top20.values, color="#275E30")
+plt.xticks(rotation=45, ha="right")
+plt.ylabel("Mean Cycle Time (minutes)")
+plt.title("Pareto Chart: Top 20 Slowest Formulas by Cycle Time")
+# add value labels above bars
+for bar in bars:
+    height = bar.get_height()
+    plt.text(
+        bar.get_x() + bar.get_width() / 2,
+        height + 1,  # slight offset above bar
+        f"{height:.1f}",
+        ha="center",
+        va="bottom",
+        fontsize=8
+    )
+plt.twinx()
+plt.plot(top20.index.astype(str), cumulative, color="red", marker="o")
+plt.ylabel("Cumulative Percentage (%)")
+plt.ylim(0, 110)
+plt.tight_layout()
+plt.savefig(f"{output_dir}/pareto_top20_cycle_time.png")
+plt.close()
+
+
+# -----------------------------
+# Fun Statistical Tests
+# -----------------------------
+#NOTE: adjusted_cycle_minutes failed both shapiro and levene so we need to apply Box-Cox to normalize the data before running ANOVA, regression etc.
+#inital test: Shapiro-Wilk p-value: 1.2338696891373568e-91, and Levene p-value: 5.948148242485977e-167
+#applied Box-Cox and reran shapiro/levene: Shapiro-Wilk p-value (Box-Cox): 2.0416967495111218e-50, and Levene p-value (Box-Cox): 0.0, and Box-Cox lambda: 0.10987661461504568 (close to log-transform... means that the data was heavily skewed right). Shapiro being so low is likely because of such a large sample size (n=8283) making shapiro hyper sensitive.
+#both are not p>0.05 so boxcox couldn't adjust/normalize the data (spread or variance) therefore NO ANOVA, ill be using Kruskal-Wallis instead, and regression will be done on the original data (not boxcox), also I'll be using Aligned Rank Transform ANOVA instead of two-way ANOVA.
+#Kruskal-Wallis H-statistic: 1512.0300346143792, and p-value: 5.483069681264602e-271 -> at least one operator's cycle time is statistically different from the others, I would repeat this for cateogry, room, and shift (these would be more interesting anyway... since obviously operators are different (especially with the outliers present))
+
+
+#keep commented OUT, this is just for reference/records
+#-----------------------------------------------------------------------
+# # apply Box-Cox transformation
+# # Box-Cox requires strictly positive values, so ensure no zeros (already know this but doing it again just in case)
+# cycle_times = df_valid["adjusted_cycle_minutes"].values
+# cycle_boxcox, lambda_val = boxcox(cycle_times)
+# df_valid["cycle_boxcox"] = cycle_boxcox
+# print("Box-Cox lambda:", lambda_val)
+
+# # shapiro on transformed data
+# shapiro_stat, shapiro_p = shapiro(df_valid["cycle_boxcox"])
+# print("Shapiro-Wilk p-value (Box-Cox):", shapiro_p)
+
+# # levene's test on transformed data
+# # Levene across operators (or any grouping)
+# groups_boxcox = [
+#     group["cycle_boxcox"].values
+#     for _, group in df_valid.groupby("INSPECTED_BY")
+# ]
+# levene_stat, levene_p = levene(*groups_boxcox)
+# print("Levene p-value (Box-Cox):", levene_p)
+#-----------------------------------------------------------------------
+
+
+# #Kruskal-Wallis test (non-parametric ANOVA) (using since I cant do ANOVA, due to Shapiro/Levene failing)
+# #group cycle times by operator (or any categorical variable)
+# #Kruskal-Wallis H-statistic: 1512.0300346143792, and p-value: 5.483069681264602e-271 -> at least one operator's cycle time is statistically different from the others
+# groups_kw = [
+#     group["adjusted_cycle_minutes"].values
+#     for _, group in df_valid.groupby("INSPECTED_BY")
+# ]
+# stat, p = kruskal(*groups_kw)
+# print("Kruskal-Wallis (Operator):")
+# print("Kruskal-Wallis H-statistic:", stat)
+# print("p-value:", p)
+
+# #Kruskal-Wallis test for Category
+# groups_kw_category = [
+#     group["adjusted_cycle_minutes"].values
+#     for _, group in df_valid.groupby("Category")
+# ]
+# stat_cat, p_cat = kruskal(*groups_kw_category)
+# print("Kruskal-Wallis (Category):")
+# print("H-statistic:", stat_cat)
+# print("p-value:", p_cat)
+
+# #Kruskal-Wallis test for Shift
+# groups_kw_shift = [
+#     group["adjusted_cycle_minutes"].values
+#     for _, group in df_valid.groupby("shift")
+# ]
+# stat_shift, p_shift = kruskal(*groups_kw_shift)
+# print("Kruskal-Wallis (Shift):")
+# print("H-statistic:", stat_shift)
+# print("p-value:", p_shift)
+
+# #Kruskal-Wallis test for Room (total)
+# groups_kw_room = [
+#     group["adjusted_cycle_minutes"].values
+#     for _, group in df_valid.groupby("ROOM_NUMBER")
+# ]
+# stat_room, p_room = kruskal(*groups_kw_room)
+# print("Kruskal-Wallis (Room):")
+# print("H-statistic:", stat_room)
+# print("p-value:", p_room)
+
+# #Kruskal-Wallis test for Room (Tea Rooms)
+# df_tea = df_valid[df_valid["ROOM_NUMBER"].isin(twb_rooms)]
+# groups_kw_tea = [
+#     group["adjusted_cycle_minutes"].values
+#     for _, group in df_tea.groupby("ROOM_NUMBER")
+# ]
+# stat_tea, p_tea = kruskal(*groups_kw_tea)
+# print("Kruskal-Wallis (Tea Rooms):")
+# print("H-statistic:", stat_tea)
+# print("p-value:", p_tea)
+
+# #Kruskal-Wallis test for Room (Powder Rooms)
+# df_powder = df_valid[df_valid["ROOM_NUMBER"].isin(pwb_rooms)]
+# groups_kw_powder = [
+#     group["adjusted_cycle_minutes"].values
+#     for _, group in df_powder.groupby("ROOM_NUMBER")
+# ]
+# stat_powder, p_powder = kruskal(*groups_kw_powder)
+# print("Kruskal-Wallis (Powder Rooms):")
+# print("H-statistic:", stat_powder)
+# print("p-value:", p_powder)
+
+# #Kruskal-Wallis test for Room (Liquids Rooms)
+# df_liquid = df_valid[df_valid["ROOM_NUMBER"].isin(lbr_rooms)]
+# groups_kw_liquid = [
+#     group["adjusted_cycle_minutes"].values
+#     for _, group in df_liquid.groupby("ROOM_NUMBER")
+# ]
+# stat_liquid, p_liquid = kruskal(*groups_kw_liquid)
+# print("Kruskal-Wallis (Liquid Rooms):")
+# print("H-statistic:", stat_liquid)
+# print("p-value:", p_liquid)
+
+# #Kruskal-Wallis test for Campaign Size
+# groups_kw_campaign = [
+#     group["adjusted_cycle_minutes"].values
+#     for _, group in df_valid.groupby("campaign_size")
+# ]
+# stat_campaign, p_campaign = kruskal(*groups_kw_campaign)
+# print("Kruskal-Wallis (Campaign Size):")
+# print("H-statistic:", stat_campaign)
+# print("p-value:", p_campaign)
+
+# # scatter plot with linear regression for ingredient count vs cycle time
+# x = df_valid["ingredient_count"].values.reshape(-1, 1)
+# y = df_valid["adjusted_cycle_minutes"].values
+# model = LinearRegression().fit(x, y)
+# r2 = model.score(x, y)
+# plt.figure(figsize=(10, 6))
+# sns.regplot(
+#     data=df_valid,
+#     x="ingredient_count",
+#     y="adjusted_cycle_minutes",
+#     scatter_kws={"alpha": 0.4},
+#     line_kws={"color": "red"}
+# )
+# plt.text(
+#     0.05, 0.95,
+#     f"R² = {r2:.3f}",
+#     transform=plt.gca().transAxes,
+#     fontsize=12,
+#     verticalalignment="top"
+# )
+# plt.title("Cycle Time vs Ingredient Count (with Linear Regression)")
+# plt.xlabel("Ingredient Count")
+# plt.ylabel("Adjusted Cycle Time (minutes)")
+# plt.tight_layout()
+# plt.savefig(f"{output_dir}/scatter_ingredients_vs_cycle.png")
+# plt.close()
+
+# # scatter plot with linear regression for kg per blend vs cycle time
+# x = df_valid["kg_per_blend"].values.reshape(-1, 1)
+# y = df_valid["adjusted_cycle_minutes"].values
+# model = LinearRegression().fit(x, y)
+# r2 = model.score(x, y)
+# plt.figure(figsize=(10, 6))
+# sns.regplot(
+#     data=df_valid,
+#     x="kg_per_blend",
+#     y="adjusted_cycle_minutes",
+#     scatter_kws={"alpha": 0.4},
+#     line_kws={"color": "red"}
+# )
+# plt.text(
+#     0.05, 0.95,
+#     f"R² = {r2:.3f}",
+#     transform=plt.gca().transAxes,
+#     fontsize=12,
+#     verticalalignment="top"
+# )
+# plt.title("Cycle Time vs KG per Blend")
+# plt.tight_layout()
+# plt.savefig(f"{output_dir}/scatter_kg_vs_cycle.png")
+# plt.close()
+
+
+# multiple linear regression (OLS) between operator, room and category
+model = smf.ols(
+    "adjusted_cycle_minutes ~ "
+    "ingredient_count + kg_per_blend + campaign_size + "
+    "C(Category, Treatment(reference='TEAS')) + "
+    "C(ROOM_NUMBER, Treatment(reference='TWB1')) + "
+    "C(INSPECTED_BY, Treatment(reference='SHARONMOR'))",
+    data=df_valid
+).fit()
+print(model.summary())
+# Save full summary
+with open(f"{output_dir}/ols_summary.txt", "w") as f:
+    f.write(model.summary().as_text())
+# Save coefficients table
+coef_table = model.summary2().tables[1]
+coef_table.to_csv(f"{output_dir}/ols_coefficients.csv")
+
+# for reference, the one above is the full model, this one is scrapped since the above is comphrensive
+# # multiple linear regression (OLS) between operator and category
+# model = smf.ols(
+#     "adjusted_cycle_minutes ~ ingredient_count + kg_per_blend + C(INSPECTED_BY)*C(Category)",
+#     data=df_valid
+# ).fit()
+# print(model.summary())
+
+
+print("Run rate analysis complete. Files saved to:", output_dir)

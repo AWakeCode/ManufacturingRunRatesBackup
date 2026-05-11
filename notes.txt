@@ -1,0 +1,170 @@
+# Alex Wakeling 03-24-2026  |     Manufacturing Run Rates Project
+# _________________________⌟
+# This file takes in the CSV output from staging.py and calculates several things, creates visualizations etc.
+
+# Formula was used as an intermediary... all work orders now have descriptions... most have category, some have family and some have SKU...
+# 
+
+import pandas as pd
+import numpy as np
+import seaborn as sns
+import matplotlib.pyplot as plt
+import os
+import time
+
+input_path = "../data/Input/AW_staging_cycle_timesAddedMOQ.csv"
+output_dir = "../data/outputs/StagingRunRates"
+os.makedirs(output_dir, exist_ok=True)
+df = pd.read_csv(
+    input_path, encoding="latin1"
+)  #dont ask why it's latin1... UTF-8 (default) breaks it. (ERROR: UnicodeDecodeError: 'utf-8' codec can't decode byte 0xe9)
+
+df["start_time"] = pd.to_datetime(df["start_time"], errors="coerce")
+df["end_time"] = pd.to_datetime(df["end_time"], errors="coerce")
+df["cycle_minutes"] = pd.to_numeric(df["cycle_minutes"], errors="coerce")
+
+#treat missing cycle times as separate category (to effectively remove them from calculations)
+df["cycle_time_status"] = np.where(
+    df["cycle_minutes"].isna(), "Missing", "Valid"
+)
+df_valid = df[df["cycle_minutes"] >= 2].copy()  # same as df (entire dataset), but only rows with cycle times >= 2 minutes (removes all zeros as well)
+
+#convert cycle_minutes to numeric (TimeError becomes NaN)
+df["cycle_minutes"] = pd.to_numeric(df["cycle_minutes"], errors="coerce")
+df_valid = df[df["cycle_minutes"] > 0].copy()
+valid_df = df_valid.copy()
+
+# -----------------------------
+# Summary Tables
+# -----------------------------
+operator_summary = (
+    valid_df.groupby("K_INSPECTED_BY")
+    .agg(
+        batches=("MBR_REF_NO", "count"),
+        avg_cycle=("cycle_minutes", "mean"),
+        median_cycle=("cycle_minutes", "median"),
+        std_cycle=("cycle_minutes", "std"),
+        #avg_run_rate=("run_rate_batches_per_hour", "mean"), #go back and impliment run_rate_batches_per_hour
+    )
+    .sort_values("avg_cycle")
+)
+
+formula_summary = (
+    valid_df.groupby("FORMULA_NUMBER")
+    .agg(
+        batches=("MBR_REF_NO", "count"),
+        avg_cycle=("cycle_minutes", "mean"),
+        median_cycle=("cycle_minutes", "median"),
+        std_cycle=("cycle_minutes", "std")
+       #avg_run_rate=("run_rate_batches_per_hour", "mean"), #go back and impliment run_rate_batches_per_hour
+    )
+    .sort_values("batches", ascending=False) #sorts largest number of batches to smallest
+)
+
+category_summary = (
+    df_valid.groupby("Category")
+    .agg(
+        batches=("MBR_REF_NO", "count"),
+        min_cycle=("cycle_minutes", "min"),
+        median_cycle=("cycle_minutes", "median"),
+        max_cycle=("cycle_minutes", "max"),
+        mean_cycle=("cycle_minutes", "mean"),
+        std_cycle=("cycle_minutes", "std"),
+    )
+    .sort_index() #alphabetical order
+)
+
+# save summaries
+operator_summary.to_csv(f"{output_dir}/operator_summary.csv")
+formula_summary.to_csv(f"{output_dir}/formula_summary.csv")
+category_summary.to_csv(f"{output_dir}/category_summary.csv")
+df.to_csv(f"{output_dir}/data_staging_run_rates.csv", index=False) #saves entire dataset, comment out to run faster if you don't need it
+
+# -----------------------------
+# Outlier Detection (Z-score) (if abs(z) > 3 then its included here as an outlier)
+# -----------------------------
+valid_df["zscore"] = (
+    valid_df["cycle_minutes"] - valid_df["cycle_minutes"].mean()
+) / valid_df["cycle_minutes"].std()
+
+outliers = valid_df[valid_df["zscore"].abs() > 3]
+outliers.to_csv(f"{output_dir}/outliers.csv", index=False)
+
+print(f"Outliers saved to: {output_dir}/outliers.csv")
+
+# -----------------------------
+# Visualizations
+# -----------------------------
+sns.set(style="whitegrid")
+
+# histogram + KDE (including zeros)
+nonzero = df[df["cycle_minutes"] > 0]
+plt.figure(figsize=(10, 6))
+sns.histplot(nonzero["cycle_minutes"], kde=True, bins=40)
+plt.title("Distribution of Staging Cycle Times (Non‑Zero Only)")
+plt.xlabel("Cycle Time (minutes)")
+plt.ylabel("Frequency")
+plt.tight_layout()
+plt.savefig(f"{output_dir}/hist_cycle_times_nonzero.png")
+plt.close()
+
+# boxplot by Operator
+#also order but based on batch count (descending), then boxplot here
+order = (
+    df_valid.groupby("K_INSPECTED_BY")["MBR_REF_NO"]
+    .count()
+    .sort_values(ascending=False)
+    .index
+)
+plt.figure(figsize=(40, 10))
+sns.boxplot(data=df_valid, x="K_INSPECTED_BY", y="cycle_minutes", order=order)
+plt.xticks(rotation=90)
+plt.title("Cycle Time by Operator")
+plt.tight_layout()
+plt.savefig(f"{output_dir}/boxplot_operator.png")
+plt.close()
+
+# boxplot by Category
+plt.figure(figsize=(12, 6))
+order = (
+    df_valid.groupby("Category")["cycle_minutes"].median().sort_values().index
+)
+sns.boxplot(data=df_valid, x="Category", y="cycle_minutes", order=order)
+plt.xticks(rotation=60)
+plt.title("Cycle Time by Category")
+plt.xlabel("Category")
+plt.ylabel("Cycle Time (minutes)")
+plt.tight_layout()
+plt.savefig(f"{output_dir}/boxplot_category.png")
+plt.close()
+
+# pareto
+formula_means = df_valid.groupby("FORMULA_NUMBER")["cycle_minutes"].mean()
+formula_means_sorted = formula_means.sort_values(ascending=False)
+top20 = formula_means_sorted.head(20)
+cumulative = top20.cumsum() / top20.sum() * 100
+plt.figure(figsize=(14, 6))
+bars = plt.bar(top20.index.astype(str), top20.values, color="#275E30")
+plt.xticks(rotation=45, ha="right")
+plt.ylabel("Mean Cycle Time (minutes)")
+plt.title("Pareto Chart: Top 20 Slowest Formulas by Cycle Time")
+# add value labels above bars
+for bar in bars:
+    height = bar.get_height()
+    plt.text(
+        bar.get_x() + bar.get_width() / 2,
+        height + 1,  # slight offset above bar
+        f"{height:.1f}",
+        ha="center",
+        va="bottom",
+        fontsize=8
+    )
+plt.twinx()
+plt.plot(top20.index.astype(str), cumulative, color="red", marker="o")
+plt.ylabel("Cumulative Percentage (%)")
+plt.ylim(0, 110)
+plt.tight_layout()
+plt.savefig(f"{output_dir}/pareto_top20_cycle_time.png")
+plt.close()
+
+print("Run rate analysis complete. Files saved to:", output_dir)

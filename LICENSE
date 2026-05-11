@@ -1,0 +1,8 @@
+notebooks/data
+notebooks/cifar_net.pth
+.ipynb_checkpoints/
+.vscode/SixSigmaSPCCodes/__pycache__/data_loader.cpython-312.pyc
+.vscode/SixSigmaSPCCodes/__pycache__/descriptive_stats.cpython-312.pyc
+.vscode/SixSigmaSPCCodes/Normality_tests.py
+.vscode/SixSigmaSPCCodes/__pycache__/Normality_tests.cpython-312.pyc
+.vscode/SixSigmaSPCCodes/__pycache__/control_charts.cpython-312.pyc
